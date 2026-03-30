@@ -91,7 +91,7 @@ sudo apt install gcc-arm-none-eabi cmake openocd
 Clone with submodules:
 
 ```bash
-git clone --recurse-submodules <repo-url>
+git clone --recurse-submodules https://github.com/jmaltar/stm32h723-synth
 ```
 
 Build:
