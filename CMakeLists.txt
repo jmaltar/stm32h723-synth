@@ -11,13 +11,15 @@ cmake_minimum_required(VERSION 3.22)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS ON)
-set(CMAKE_CXX_STANDARD 17)
+# The engine is ISO C++20; compiler extensions are switched off.
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Define the build type
+# Define the build type. Release (-O2, see cmake/gcc-arm-none-eabi.cmake) is
+# used unless another one is given.
 if(NOT CMAKE_BUILD_TYPE)
-    set(CMAKE_BUILD_TYPE "Debug")
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
 # Set the project name
@@ -44,24 +46,33 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined library search paths
 )
 
-set(SYNTH_DIR ${CMAKE_CURRENT_SOURCE_DIR}/synth)
-set(TINYUSB_DIR /home/jurica/.pico-sdk/sdk/2.2.0/lib/tinyusb/src)
+# The engine. By default the submodule; another checkout of it can be given
+# with -DSYNTH_DIR=<path>.
+set(SYNTH_DIR ${CMAKE_CURRENT_SOURCE_DIR}/synth CACHE PATH "Directory of the synth engine")
+
+# TinyUSB sources. By default the copy that comes with the Pico SDK 2.3.1;
+# another one can be given with -DTINYUSB_DIR=<path to tinyusb/src>.
+set(TINYUSB_DIR $ENV{HOME}/.pico-sdk/sdk/2.3.1/lib/tinyusb/src CACHE PATH "The src directory of TinyUSB")
+if(NOT EXISTS ${TINYUSB_DIR}/tusb.h)
+    message(FATAL_ERROR "TinyUSB was not found in ${TINYUSB_DIR}; give its src directory with -DTINYUSB_DIR=<path>")
+endif()
+
+# The instruction cache and the data cache of the Cortex-M7. With OFF the
+# firmware is built without the two calls that enable them (see main.cpp).
+option(ENABLE_CPU_CACHES "Enable the instruction cache and the data cache" ON)
 
 # Add sources to executable
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/main.cpp
-    Core/Src/clock.cpp
     Core/Src/usb_descriptors.c
     # Synthesis engine (shared)
     ${SYNTH_DIR}/adsr.cpp
     ${SYNTH_DIR}/oscillator.cpp
     ${SYNTH_DIR}/voice.cpp
-    ${SYNTH_DIR}/synth.cpp
     # TinyUSB core
     ${TINYUSB_DIR}/tusb.c
     ${TINYUSB_DIR}/common/tusb_fifo.c
     ${TINYUSB_DIR}/device/usbd.c
-    ${TINYUSB_DIR}/device/usbd_control.c
     # MIDI class
     ${TINYUSB_DIR}/class/midi/midi_device.c
     # DWC2 backend for STM32H7 OTG HS
@@ -69,18 +80,11 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${TINYUSB_DIR}/portable/synopsys/dwc2/dwc2_common.c
 )
 
-set(SYNTH_SOURCES
-    ${SYNTH_DIR}/adsr.cpp
-    ${SYNTH_DIR}/oscillator.cpp
-    ${SYNTH_DIR}/voice.cpp
-    ${SYNTH_DIR}/synth.cpp
-)
-
-# Keep HAL/USB conservative, but allow faster floating-point optimizations in
-# the synth engine for better DSP throughput.
-set_source_files_properties(${SYNTH_SOURCES} PROPERTIES
-    COMPILE_OPTIONS "$<$<CONFIG:Release>:-ffast-math;-fno-math-errno;-ffp-contract=fast>"
-)
+# Older versions of TinyUSB (e.g., the one of the Pico SDK 2.2.0) have the
+# control transfers in a file of their own; in newer ones they are in usbd.c.
+if(EXISTS ${TINYUSB_DIR}/device/usbd_control.c)
+    target_sources(${CMAKE_PROJECT_NAME} PRIVATE ${TINYUSB_DIR}/device/usbd_control.c)
+endif()
 
 # Add include paths
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
@@ -94,6 +98,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
     CFG_TUSB_MCU=OPT_MCU_STM32H7
     SYNTH_N_VOICES=9
+    ENABLE_CPU_CACHES=$<BOOL:${ENABLE_CPU_CACHES}>
 )
 
 # Remove wrong libob.a library dependency when using cpp files

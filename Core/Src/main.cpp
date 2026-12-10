@@ -2,6 +2,10 @@
 #include "tusb.h"
 #include <stdio.h>
 #include <string.h>
+#include <algorithm>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
 #include "synth.h"
 #include "voice.h"
 
@@ -11,12 +15,40 @@ DMA_HandleTypeDef  hdma_spi1_tx;
 UART_HandleTypeDef huart4;
 PCD_HandleTypeDef  hpcd_USB_OTG_HS;
 
-/* Audio buffer in AXI SRAM (RAM_D1): DMA cannot access DTCM on STM32H7 */
-__attribute__((section(".dma_buffers")))
-int16_t audio_buffer[buffer_length];
+// Mono samples rendered by one call of the synthesizer, i.e., by one DMA
+// callback.
+constexpr std::size_t block_length{16};
 
-// Synth<SimpleVoice<buffer_length_div_4>> synth{sample_rate};
-Synth<FMVoice<buffer_length_div_4>> synth{sample_rate};
+// The DMA buffer holds two blocks. One block is block_length stereo frames,
+// i.e., 2 * block_length 16-bit values.
+constexpr std::size_t half_buffer_length{2 * block_length};
+constexpr std::size_t audio_buffer_length{2 * half_buffer_length};
+
+// The MPU region that makes the audio buffer non-cacheable (see MPU_Config).
+// The size of a region is a power of two, at least 32 bytes (one cache line),
+// and a region starts at a multiple of its size. The buffer is aligned to the
+// size of the region, so the region starts where the buffer starts, covers
+// all of it and covers only whole cache lines.
+constexpr std::size_t dma_region_bytes{
+    std::bit_ceil(std::max(audio_buffer_length * sizeof(int16_t), std::size_t{32}))};
+// Size as the MPU expects it: log2(bytes) - 1, e.g., MPU_REGION_SIZE_32B is 4.
+constexpr uint8_t dma_region_size{static_cast<uint8_t>(std::countr_zero(dma_region_bytes) - 1)};
+static_assert(dma_region_bytes >= audio_buffer_length * sizeof(int16_t));
+static_assert(dma_region_size >= MPU_REGION_SIZE_32B && dma_region_size <= MPU_REGION_SIZE_4GB);
+
+/* Audio buffer in AXI SRAM (RAM_D1): DMA cannot access DTCM on STM32H7 */
+__attribute__((section(".dma_buffers"), aligned(dma_region_bytes)))
+int16_t audio_buffer[audio_buffer_length];
+
+// The instruction cache and the data cache are enabled unless the firmware is
+// built with -DENABLE_CPU_CACHES=OFF (see CMakeLists.txt).
+#ifndef ENABLE_CPU_CACHES
+#define ENABLE_CPU_CACHES 1
+#endif
+
+// using SynthVoice = SimpleVoice<block_length>;
+using SynthVoice = FMVoice<block_length>;
+Synth<SynthVoice> synth;
 
 /* DWT callback timing (experiment — uncomment to enable)
 volatile uint32_t cb_min   = UINT32_MAX;
@@ -40,7 +72,7 @@ extern "C" void HAL_I2S_TxHalfCpltCallback(I2S_HandleTypeDef *hi2s) {
 }
 
 extern "C" void HAL_I2S_TxCpltCallback(I2S_HandleTypeDef *hi2s) {
-    synth(audio_buffer + buffer_length_div_2);
+    synth(audio_buffer + half_buffer_length);
 }
 
 static void midi_task(void) {
@@ -199,6 +231,25 @@ static void MPU_Config(void) {
     MPU_InitStruct.IsCacheable      = MPU_ACCESS_NOT_CACHEABLE;
     MPU_InitStruct.IsBufferable     = MPU_ACCESS_NOT_BUFFERABLE;
     HAL_MPU_ConfigRegion(&MPU_InitStruct);
+
+    /* Region 1: the audio buffer is normal memory that is not cacheable.
+       The DMA reads the buffer from the AXI SRAM itself, so what the CPU
+       writes to it must not stay in the data cache. A read or a write of a
+       non-cacheable address never uses the data cache. Among overlapping
+       regions the one with the higher number applies. */
+    MPU_InitStruct.Enable           = MPU_REGION_ENABLE;
+    MPU_InitStruct.Number           = MPU_REGION_NUMBER1;
+    MPU_InitStruct.BaseAddress      = reinterpret_cast<uint32_t>(audio_buffer);
+    MPU_InitStruct.Size             = dma_region_size;
+    MPU_InitStruct.SubRegionDisable = 0x00;
+    MPU_InitStruct.TypeExtField     = MPU_TEX_LEVEL1;
+    MPU_InitStruct.AccessPermission = MPU_REGION_FULL_ACCESS;
+    MPU_InitStruct.DisableExec      = MPU_INSTRUCTION_ACCESS_DISABLE;
+    MPU_InitStruct.IsShareable      = MPU_ACCESS_SHAREABLE;
+    MPU_InitStruct.IsCacheable      = MPU_ACCESS_NOT_CACHEABLE;
+    MPU_InitStruct.IsBufferable     = MPU_ACCESS_NOT_BUFFERABLE;
+    HAL_MPU_ConfigRegion(&MPU_InitStruct);
+
     HAL_MPU_Enable(MPU_PRIVILEGED_DEFAULT);
 }
 
@@ -212,14 +263,21 @@ extern "C" void Error_Handler(void) {
 int main(void)
 {
     MPU_Config();
+
+    /* The caches are enabled after the MPU, so that the audio buffer is
+       already non-cacheable when the data cache is switched on. Both
+       functions invalidate their cache before they enable it. */
+#if ENABLE_CPU_CACHES
+    SCB_EnableICache();
+    SCB_EnableDCache();
+#endif
+
     HAL_Init();
     SystemClock_Config();
 
     MX_GPIO_Init();
     MX_UART4_Init();
     PeriphCommonClock_Config();   /* PLL3 for SPI1/I2S only */
-
-    /* D-Cache is off by default on STM32H7 — no need to disable it */
 
     /* DWT enable (experiment — uncomment to enable)
     CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
@@ -231,7 +289,7 @@ int main(void)
     MX_I2S1_Init();
     MX_USB_OTG_HS_PCD_Init();
     tusb_init();
-    HAL_I2S_Transmit_DMA(&hi2s1, reinterpret_cast<uint16_t*>(audio_buffer), buffer_length);
+    HAL_I2S_Transmit_DMA(&hi2s1, reinterpret_cast<uint16_t*>(audio_buffer), audio_buffer_length);
 
     while (1) {
         tud_task();
